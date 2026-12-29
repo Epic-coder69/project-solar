@@ -14,6 +14,7 @@ Legacy command aliases and all stored NASA data paths are preserved.
 """
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -107,8 +108,12 @@ def invoke(command: str, args: list[str]) -> int:
     }
     if command in legacy_modes:
         args = [legacy_modes[command], *args]
+    # Same encoding as before, but "?" instead of a crash for "⊙" when Windows
+    # redirects output to a file or pipe in a legacy code page.
+    env = {**os.environ}
+    env.setdefault("PYTHONIOENCODING", ":replace")
     return subprocess.call(
-        [sys.executable, str(source), *args], cwd=str(ROOT)
+        [sys.executable, str(source), *args], cwd=str(ROOT), env=env
     )
 
 
@@ -145,4 +150,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(errors="replace")
     raise SystemExit(main())

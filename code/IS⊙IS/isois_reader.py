@@ -410,6 +410,18 @@ def choose_sources(days, cache, *, download, offline, session=None):
     return selected, missing
 
 
+def _check_cdf_has_variables(path):
+    """cdflib has no close(): release the object here so that the caller can
+    rename the file on Windows, which refuses to rename an open file."""
+    opened = _cdf_module().CDF(str(path))
+    try:
+        info = opened.cdf_info()
+    finally:
+        del opened
+    if not info.zVariables and not info.rVariables:
+        raise IOError('Downloaded CDF has no variables')
+
+
 def download_file(session, filename, cache, *, attempts=4, pause=time.sleep):
     """Verified atomic HTTP transfer with safe Range resume and no deletion."""
     cache = Path(cache)
@@ -445,15 +457,7 @@ def download_file(session, filename, cache, *, attempts=4, pause=time.sleep):
                 if size == 0 or expected_total and size != expected_total:
                     raise IOError(f'Transfer incomplete: {size} bytes, expected {expected_total}')
             # Open the CDF before making it the trusted cached file.
-            module = _cdf_module()
-            opened = module.CDF(str(part))
-            try:
-                info = opened.cdf_info()
-                if not info.zVariables and not info.rVariables:
-                    raise IOError('Downloaded CDF has no variables')
-            finally:
-                if hasattr(opened, 'close'):
-                    opened.close()
+            _check_cdf_has_variables(part)
             part.replace(dest)
             return dest
         except Exception as exc:
@@ -799,6 +803,41 @@ def _summary_self_test():
             assert 'integrity' in str(err)
         else:
             raise AssertionError('Tampered FIELDS catalog was accepted')
+    # The finished download must not be renamed while its CDF is still open.
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    open_cdfs = []
+
+    class OpenCDF:
+        def __init__(self, path):
+            open_cdfs.append(path)
+
+        def cdf_info(self):
+            return SimpleNamespace(zVariables=['Epoch'], rVariables=[])
+
+        def __del__(self):
+            open_cdfs.pop()
+
+    class Response:
+        status_code, headers = 200, {'Content-Length': '4'}
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+        def raise_for_status(self): pass
+        def iter_content(self, chunk_size): yield b'data'
+
+    real_replace = Path.replace
+
+    def windows_replace(self, destination):
+        assert not open_cdfs, 'CDF still open: rename fails on Windows'
+        return real_replace(self, destination)
+
+    with tempfile.TemporaryDirectory() as tmp, \
+            patch.object(sys.modules[__name__], '_cdf_module',
+                         return_value=SimpleNamespace(CDF=OpenCDF)), \
+            patch.object(Path, 'replace', windows_replace):
+        saved = download_file(SimpleNamespace(get=lambda *a, **k: Response()),
+                              'x.cdf', tmp, attempts=1)
+        assert saved.read_bytes() == b'data'
     print('PASS: CDF metadata/time, invalid masks, event boundaries and checksum, UTC overlap and halo, version selection')
 
 

@@ -293,6 +293,25 @@ def _nasa_catalog_json(url, attempts=6, pause=time.sleep):
     raise RuntimeError("Unreachable NASA catalog retry state")
 
 
+def _check_full_cdf(path):
+    """Raise unless path is a readable CDF with the FIELDS variables.
+
+    cdflib has no close(); it holds the file open until the object is
+    released. Keeping it local lets the caller rename the file on Windows,
+    which refuses to rename or delete an open file.
+    """
+    cdf = cdflib.CDF(str(path))
+    try:
+        info = cdf.cdf_info()
+    finally:
+        del cdf
+    variables = {v.lower() for v in (
+        list(info.zVariables) + list(info.rVariables))}
+    if (FULL_VECTOR.lower() not in variables or
+            FULL_EPOCH.lower() not in variables):
+        raise ValueError("Expected FIELDS variables missing")
+
+
 def _download_full_cdf(address, target, attempts=6, pause=time.sleep):
     """Retry interrupted NASA CDF downloads and resume verified byte ranges.
 
@@ -383,13 +402,7 @@ def _download_full_cdf(address, target, attempts=6, pause=time.sleep):
             # Check that NASA's CDF structure is actually readable before
             # promoting a partial download into the permanent cache.
             try:
-                cdf = cdflib.CDF(str(partial))
-                info = cdf.cdf_info()
-                variables = {v.lower() for v in (
-                    list(info.zVariables) + list(info.rVariables))}
-                if (FULL_VECTOR.lower() not in variables or
-                        FULL_EPOCH.lower() not in variables):
-                    raise ValueError("Expected FIELDS variables missing")
+                _check_full_cdf(partial)
             except Exception as exc:
                 partial.unlink(missing_ok=True)
                 raise ValueError(
@@ -1098,10 +1111,28 @@ def _screen_self_test():
                       'Content-Range': 'bytes 1024-2047/2048'},
                 b'B'*1024)
 
+        open_cdfs = []
+
+        class FakeCDF:
+            def __init__(self, path):
+                open_cdfs.append(path)
+
+            def cdf_info(self):
+                return SimpleNamespace(
+                    zVariables=[FULL_VECTOR, FULL_EPOCH], rVariables=[])
+
+            def __del__(self):
+                open_cdfs.pop()
+
+        real_replace = Path.replace
+
+        def windows_replace(self, destination):
+            assert not open_cdfs, "CDF still open: rename fails on Windows"
+            return real_replace(self, destination)
+
         with patch("requests.get", side_effect=interrupted_get), \
-             patch("cdflib.CDF") as cdf_open:
-            cdf_open.return_value.cdf_info.return_value = SimpleNamespace(
-                zVariables=[FULL_VECTOR, FULL_EPOCH], rVariables=[])
+             patch("cdflib.CDF", FakeCDF), \
+             patch.object(Path, "replace", windows_replace):
             output = _download_full_cdf(
                 "https://example.org/synthetic.cdf", target, attempts=2,
                 pause=lambda seconds: None)

@@ -669,9 +669,9 @@ def unlabeled_quality_bits(values):
     vals = vals[(vals >= 0) & (vals <= 65535)]
     ints = vals.astype(np.uint64)
     return {
-        str(bit): int(np.count_nonzero((ints & (np.uint64(1) << np.uint64(bit)) != 0))
+        str(bit): int(np.count_nonzero((ints & (np.uint64(1) << np.uint64(bit)) != 0)))
         for bit in range(16)
-        if np.any((ints & (np.uint64(1) << np.uint64(bit)) != 0)
+        if np.any((ints & (np.uint64(1) << np.uint64(bit)) != 0))
     }
 
 
@@ -1008,6 +1008,10 @@ def recover_event_sources(out_dir, cache, *, max_file_mib=1024,
     if not manifest.is_file():
         raise FileNotFoundError(f"Extract the event first: {manifest}")
     frame = pd.read_csv(manifest, dtype=str, keep_default_na=False)
+    # The limit counts time-subset segments, not every manifest row.
+    if "source_kind" not in frame:
+        frame["source_kind"] = ""
+    frame = frame.loc[frame["source_kind"] == "time_subset"]
     if max_segments:
         frame = frame.iloc[:max_segments]
     budget = [int(max_total_mib * 1048576)]
@@ -1016,8 +1020,6 @@ def recover_event_sources(out_dir, cache, *, max_file_mib=1024,
     for _, entry in frame.iterrows():
         product = str(entry["product"])
         if product not in CATALOG:
-            continue
-        if entry.get("source_kind") != "time_subset":
             continue
         item = Path(str(entry["metadata"]))
         if not item.exists():
@@ -1548,6 +1550,14 @@ def extract_events(csv_path, output_dir, cache, products, *, max_events=0,
                                 and prior.get("support_seconds") == float(support_seconds)
                                 and prior.get("source_file")
                                 and path.stat().st_size > 100):
+                            # Provenance must survive a resume: source recovery
+                            # selects manifest rows by source_kind.
+                            row.update({k: prior[k] for k in (
+                                "source_status", "source_file", "source_url",
+                                "source_kind", "records_immediate_pre",
+                                "records_immediate_post", "records_outer_support",
+                                "spc_steps_during_event",
+                                "unassigned_time_variables") if k in prior})
                             row.update({"status": "resumed",
                                         "saved_variables": prior.get("saved_variables", 0),
                                         "records_primary_epoch": prior.get("records_primary_epoch", 0),
@@ -1759,6 +1769,9 @@ def event_self_test():
                                    ["spc-l3i"], max_events=1,
                                    before_seconds=1, after_seconds=1, support_seconds=0)
             assert again["status_counts"] == {"resumed": 1}
+            resumed = pd.read_csv(target / "event_manifest.csv").iloc[0]
+            assert resumed["source_kind"] == "synthetic_fixture"
+            assert resumed["source_file"].endswith("fixture.cdf")
             audited = audit_event_archives(target)
             assert audited["segments_with_during_epoch"] == 1
             assert audited["segments_with_skipped_variables"] == 1
@@ -1790,7 +1803,10 @@ def event_self_test():
             source_meta.write_text(json.dumps(saved_metadata), encoding="utf-8")
             manifest = pd.read_csv(target / "event_manifest.csv")
             manifest.loc[0, "source_kind"] = "time_subset"
-            manifest.to_csv(target / "event_manifest.csv", index=False)
+            # A daily-file row ahead of the subset must not use up max_segments.
+            daily = manifest.assign(source_kind="original_daily_cdf")
+            pd.concat([daily, manifest]).to_csv(
+                target / "event_manifest.csv", index=False)
             with (patch.object(sys.modules[__name__], "available_file",
                                return_value={"status": "cached",
                                              "path": str(Path(directory) / "original.cdf")}),
